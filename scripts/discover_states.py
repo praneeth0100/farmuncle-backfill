@@ -9,7 +9,7 @@ import requests
 import json
 from collections import defaultdict
 
-API_KEY  = os.environ.get("DATA_GOV_API_KEY", "579b464db66ec23bdd000001a355f67ff76648f0778b1d31107d4a6c")
+API_KEY  = os.environ["DATA_GOV_API_KEY"]
 API_BASE = "https://api.data.gov.in/resource/35985678-0d79-46b4-9ed6-6f13308a1d24"
 
 HEADERS = {
