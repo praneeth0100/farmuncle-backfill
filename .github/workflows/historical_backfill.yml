@@ -1,0 +1,40 @@
+name: Historical Weekly Backfill
+
+on:
+  schedule:
+    - cron: '0 */8 * * *'  # every 8 hours — real runs take ~2h, concurrency guard below covers any overrun
+  workflow_dispatch:
+    inputs:
+      max_weeks:
+        description: 'Max weeks to process this run'
+        required: false
+        default: '25'
+
+concurrency:
+  group: historical-backfill
+  cancel-in-progress: false
+
+jobs:
+  historical_sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install supabase requests
+
+      - name: Run historical backfill
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          HISTORY_SUPABASE_URL: ${{ secrets.HISTORY_SUPABASE_URL }}
+          HISTORY_SUPABASE_SERVICE_KEY: ${{ secrets.HISTORY_SUPABASE_SERVICE_KEY }}
+          DATA_GOV_API_KEY: ${{ secrets.DATA_GOV_API_KEY }}
+        run: python scripts/backfill_weekly_history.py "${{ inputs.max_weeks || '25' }}"

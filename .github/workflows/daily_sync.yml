@@ -1,0 +1,40 @@
+name: Daily Mandi Price Sync
+
+on:
+  schedule:
+    - cron: '30 21 * * *'  # runs every day at 3:00 AM IST
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Leave empty for yesterday only. Type a number for backfill days e.g. 7'
+        required: false
+        default: ''
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install supabase requests
+
+      - name: Run sync
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          DATA_GOV_API_KEY: ${{ secrets.DATA_GOV_API_KEY }}
+        run: |
+          MODE="${{ github.event.inputs.mode }}"
+          if [ -n "$MODE" ]; then
+            python scripts/sync_prices_v2.py backfill $MODE
+          else
+            python scripts/sync_prices_v2.py daily
+          fi
