@@ -5,6 +5,7 @@ import time
 import requests
 from datetime import datetime, timedelta
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from supabase import create_client
 import boto3
 from botocore.config import Config
@@ -58,13 +59,17 @@ supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 # Account 2 client — progress tracking only, no price data anymore
 supabase_history = create_client(HISTORY_SUPABASE_URL, HISTORY_SUPABASE_KEY)
 
-# R2 (S3-compatible) client — where all price history now lives
+# R2 (S3-compatible) client — where all price history now lives.
+# max_pool_connections is bumped to match our parallel worker count so
+# boto3 doesn't log pool-exhaustion warnings or silently queue requests.
+R2_MAX_WORKERS = 20
+
 r2 = boto3.client(
     "s3",
     endpoint_url=f"https://{R2_ACCOUNT_ID}.r2.cloudflarestorage.com",
     aws_access_key_id=R2_ACCESS_KEY_ID,
     aws_secret_access_key=R2_SECRET_ACCESS_KEY,
-    config=Config(signature_version="s3v4"),
+    config=Config(signature_version="s3v4", max_pool_connections=R2_MAX_WORKERS + 5),
     region_name="auto",
 )
 
@@ -171,6 +176,7 @@ def fetch_state_day(state, date_v2):
         if len(batch) < PAGE_SIZE:
             break
         offset += PAGE_SIZE
+        print(f"      ...paginating {state}, {len(records)} records so far")
         time.sleep(0.3)
     return records
 
@@ -192,9 +198,11 @@ def process_week(week_start):
     for day_offset in range(7):
         day = week_start + timedelta(days=day_offset)
         date_v2 = day.strftime("%d-%m-%Y")
+        print(f"  fetching {date_v2} across {len(STATES)} states...")
 
-        for state in STATES:
+        for state_idx, state in enumerate(STATES, 1):
             records = fetch_state_day(state, date_v2)
+            print(f"    [{state_idx}/{len(STATES)}] {state}: {len(records)} records")
             for rec in records:
                 try:
                     commodity = rec.get("Commodity", "").strip()
@@ -265,22 +273,20 @@ def fetch_existing_r2_file(r2_key):
         raise
 
 
-def flush_to_r2():
+def upload_one_key(crop_id, mandi_id, variety, new_weeks):
     """
-    For every crop-mandi-variety touched this run: download the existing
-    R2 file (if any), merge in this run's new weeks (deduped by
-    year+week, new data wins on conflict), sort, and upload once.
+    Handles one crop-mandi-variety file end to end: download existing
+    (if any), merge in new weeks, upload. Runs inside a worker thread.
+    Returns None on success, or the (key, error) tuple on failure — never
+    raises, so one bad file can't take down the whole ThreadPoolExecutor.
     """
-    total_keys = len(run_accumulator)
-    print(f"\nFlushing {total_keys} crop-mandi-variety files to R2...")
-
-    for i, ((crop_id, mandi_id, variety), new_weeks) in enumerate(run_accumulator.items(), 1):
-        slug = variety_slug(variety)
-        r2_key = f"history/{crop_id}/{mandi_id}/{slug}.json"
-
+    slug = variety_slug(variety)
+    r2_key = f"history/{crop_id}/{mandi_id}/{slug}.json"
+    try:
         existing_weeks = fetch_existing_r2_file(r2_key)
 
-        # Merge: key by (year, week), new data overwrites old on conflict
+        # Merge: key by (year, week), new data overwrites old on conflict.
+        # Safe to re-run — idempotent regardless of what ran before.
         merged = {(w["year"], w["week"]): w for w in existing_weeks}
         for w in new_weeks:
             merged[(w["year"], w["week"])] = w
@@ -301,11 +307,56 @@ def flush_to_r2():
             ContentType="application/json",
             CacheControl=CACHE_CONTROL,
         )
+        return None
+    except Exception as e:
+        return (r2_key, str(e))
 
-        if i % 500 == 0 or i == total_keys:
-            print(f"  flushed {i}/{total_keys} files")
 
-    print("Flush complete.")
+def flush_to_r2():
+    """
+    Uploads every crop-mandi-variety touched this run, in parallel, using
+    a thread pool. Each key is fully independent (own GET + merge + PUT),
+    so there's no shared mutable state that could corrupt a file — workers
+    only ever read their own assigned (crop_id, mandi_id, variety, weeks)
+    tuple from run_accumulator, which is fully populated and no longer
+    being written to by the time this runs.
+
+    Returns the list of (r2_key, error_message) failures, if any. An empty
+    list means every file uploaded cleanly.
+    """
+    total_keys = len(run_accumulator)
+    print(f"\nFlushing {total_keys} crop-mandi-variety files to R2 "
+          f"using {R2_MAX_WORKERS} parallel workers...")
+
+    failures = []
+    completed = 0
+
+    with ThreadPoolExecutor(max_workers=R2_MAX_WORKERS) as executor:
+        future_to_key = {
+            executor.submit(upload_one_key, crop_id, mandi_id, variety, new_weeks): (crop_id, mandi_id, variety)
+            for (crop_id, mandi_id, variety), new_weeks in run_accumulator.items()
+        }
+
+        for future in as_completed(future_to_key):
+            completed += 1
+            result = future.result()  # upload_one_key never raises, always returns None or a tuple
+            if result is not None:
+                failures.append(result)
+
+            if completed % 500 == 0 or completed == total_keys:
+                print(f"  uploaded {completed}/{total_keys} "
+                      f"({len(failures)} failed so far)")
+
+    if failures:
+        print(f"\n{len(failures)} file(s) FAILED to upload:")
+        for r2_key, err in failures[:20]:
+            print(f"  - {r2_key}: {err}")
+        if len(failures) > 20:
+            print(f"  ... and {len(failures) - 20} more (see full list above/in logs)")
+    else:
+        print("Flush complete — all files uploaded successfully.")
+
+    return failures
 
 
 def get_progress():
@@ -362,50 +413,59 @@ if __name__ == "__main__":
     print(f"Will process up to {max_weeks_per_run} weeks")
     print(f"Stops at today's week ({today_monday})")
 
-    # Flush to R2 + save progress every N weeks, not just at the very end.
-    # This way, if the run gets interrupted (timeout, network issue,
-    # manually stopped), at most the last few weeks need re-fetching —
-    # not the whole run. This is the equivalent safety net the original
-    # per-week-Supabase-write had, adapted for R2's "download-merge-upload
-    # per file" pattern which is cheaper done in small batches than either
-    # every single week or only once at the very end.
-    FLUSH_EVERY_N_WEEKS = 5
-
+    # Flush ONCE at the very end of the run, not every few weeks. This is
+    # safe now because:
+    #  1. Re-fetching from the government API (the cost of "starting over"
+    #     on interruption) is fast — confirmed from real runs.
+    #  2. The merge logic is idempotent — re-processing the same weeks a
+    #     second time just re-writes the same values, no duplication.
+    #  3. Flushing once per run (instead of every 5 weeks) means each file
+    #     gets downloaded+re-uploaded once instead of repeatedly, which is
+    #     the main lever for cutting total R2 operations.
+    # Progress is only advanced if EVERY file uploaded successfully — if
+    # anything failed, we leave progress untouched so the next run simply
+    # redoes this same batch from the government API, automatically, with
+    # no manual bookkeeping needed.
     failures = load_failures()
     weeks_done_this_run = 0
-    weeks_since_flush = 0
     current_week = last_done + timedelta(weeks=1)
 
     while weeks_done_this_run < max_weeks_per_run and current_week < today_monday:
         process_week(current_week)
         weeks_done_this_run += 1
-        weeks_since_flush += 1
         total_done_before += 1
         current_week += timedelta(weeks=1)
         time.sleep(1)
 
-        if weeks_since_flush >= FLUSH_EVERY_N_WEEKS:
-            flush_to_r2()
-            run_accumulator.clear()
-            last_completed_so_far = current_week - timedelta(weeks=1)
-            update_progress(last_completed_so_far, total_done_before)
-            weeks_since_flush = 0
-
-    # Final flush for any remaining weeks that didn't hit a full batch of N.
-    if run_accumulator:
-        flush_to_r2()
-        last_completed_this_run = current_week - timedelta(weeks=1)
-        update_progress(last_completed_this_run, total_done_before)
-
     last_completed_this_run = current_week - timedelta(weeks=1)
+    upload_failures = []
+
+    if run_accumulator:
+        upload_failures = flush_to_r2()
+        if not upload_failures:
+            update_progress(last_completed_this_run, total_done_before)
+        else:
+            print(f"\n{len(upload_failures)} file(s) failed to upload — "
+                  f"progress NOT advanced. Next run will automatically "
+                  f"redo this same batch from the government API.")
+
     save_failures(failures)
 
     print(f"\n{'='*50}")
     print(f"Run complete: {weeks_done_this_run} weeks processed this run")
-    print(f"Total weeks done overall: {total_done_before}")
-    print(f"Now caught up to: {last_completed_this_run}")
-    if current_week >= today_monday:
-        print("FULLY CAUGHT UP — historical backfill complete!")
+    if upload_failures:
+        print(f"Total weeks done overall: {total_done_before - weeks_done_this_run} "
+              f"(NOT advanced due to upload failures)")
+        print(f"Still resuming from: {last_done} (unchanged)")
+    else:
+        print(f"Total weeks done overall: {total_done_before}")
+        print(f"Now caught up to: {last_completed_this_run}")
+        if current_week >= today_monday:
+            print("FULLY CAUGHT UP — historical backfill complete!")
     if failures:
         print(f"{len(failures)} week(s) have failures — check weekly_backfill_failures.json")
     print(f"{'='*50}")
+
+    if upload_failures:
+        exit(1)  # non-zero exit so GitHub Actions shows this run as failed,
+                  # not a misleadingly green checkmark
