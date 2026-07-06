@@ -32,6 +32,7 @@ jobs:
 
       - name: Run historical backfill to R2
         env:
+          PYTHONUNBUFFERED: "1"
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           HISTORY_SUPABASE_URL: ${{ secrets.HISTORY_SUPABASE_URL }}
