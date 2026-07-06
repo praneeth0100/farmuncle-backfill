@@ -44,10 +44,21 @@ HEADERS = {
 FAILURES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "weekly_backfill_failures.json")
 
 # Fetching 33 states/day is embarrassingly parallel — none of them depend
-# on each other. Kept modest (not matching R2's 20) since we don't know
-# the government API's real throttling behavior under concurrency; this
-# is a starting point to benchmark, not an assumed-optimal number.
-FETCH_MAX_WORKERS = 10
+# on each other. Lowered from 10 to 4: a run that pulled a large burst of
+# data (13k+ rows in 4 days) was immediately followed by ~27 straight days
+# of every single state returning 0 records — the signature of tripping
+# a rate limit or daily quota, not a real nationwide reporting gap. Start
+# conservative and raise it only after confirming (via the api_anomalies
+# log) that this level runs clean for a full historical stretch.
+FETCH_MAX_WORKERS = 4
+
+# Minimum gap between kicking off requests for different states, so we
+# don't fire 33 requests in the same instant even at low worker counts.
+INTER_STATE_DELAY_SECONDS = 0.5
+
+# Minimum gap between finishing one day's 33-state fetch and starting the
+# next day's, to spread the daily call volume out further.
+INTER_DAY_DELAY_SECONDS = 3
 
 STATES = [
     "Andhra Pradesh", "Arunachal Pradesh", "Assam", "Bihar",
@@ -97,6 +108,13 @@ mandi_cache = {}
 # (crop_id, mandi_id, variety) -> list of week dicts. Written to R2 once,
 # at the very end of the run, per key (see flush_to_r2()).
 run_accumulator = defaultdict(list)
+
+# Tracks state-days where the API gave us something other than a clean
+# "200 + records list" response, so a rate-limit/quota/error condition
+# shows up in the logs and in weekly_backfill_failures.json instead of
+# silently looking like "0 records" (a real farmer-facing bug we hit:
+# the whole month of Jan 2016 looked empty because of this).
+api_anomalies = []
 
 
 def slugify(text):
@@ -155,27 +173,95 @@ def get_or_create_mandi(market, state, district):
     return slug
 
 
-def fetch_page(params):
+def fetch_page(params, context=""):
+    """
+    Fetches one page from the government API.
+
+    IMPORTANT: this now actually validates the HTTP status code and the
+    shape of the JSON body before treating it as "no records". Previously
+    this function returned r.json() unconditionally — if the API replied
+    200 OK with an error/quota-exceeded body instead of a real
+    {"records": [...]} payload, that body was silently interpreted
+    downstream as "0 records for this state/day", with no error, no
+    retry, and no trace in the logs. That's exactly what happened for
+    ~27 days straight in one run: every state came back "0 records" and
+    it looked like a nationwide market closure, when it was actually a
+    swallowed error response.
+
+    Returns a dict with a "records" key on success, or None if every
+    retry failed / returned something unusable. Anomalies are also
+    appended to the module-level api_anomalies list for visibility.
+    """
+    last_anomaly = None
+
     for attempt in range(4):
         try:
             r = session.get(API_BASE_V2, params=params, headers=HEADERS, timeout=90)
-            return r.json()
+
+            if r.status_code == 429:
+                wait = 30 * (attempt + 1)
+                msg = f"429 rate-limited{(' [' + context + ']') if context else ''}, retrying in {wait}s..."
+                print(f"      {msg}")
+                last_anomaly = {"context": context, "status_code": 429, "body": r.text[:500]}
+                time.sleep(wait)
+                continue
+
+            if r.status_code != 200:
+                msg = (f"HTTP {r.status_code}{(' [' + context + ']') if context else ''}: "
+                       f"{r.text[:300]}")
+                print(f"      {msg}")
+                last_anomaly = {"context": context, "status_code": r.status_code, "body": r.text[:500]}
+                time.sleep(15 * (attempt + 1))
+                continue
+
+            try:
+                data = r.json()
+            except ValueError:
+                msg = f"non-JSON 200 response{(' [' + context + ']') if context else ''}: {r.text[:300]}"
+                print(f"      {msg}")
+                last_anomaly = {"context": context, "status_code": 200, "body": r.text[:500],
+                                 "note": "non-JSON body"}
+                time.sleep(15 * (attempt + 1))
+                continue
+
+            if not isinstance(data, dict) or "records" not in data:
+                # 200 OK but not the shape we expect — commonly how
+                # data.gov.in reports quota/key errors, so this is the
+                # case that silently masqueraded as "0 records" before.
+                msg = (f"200 OK but no 'records' key{(' [' + context + ']') if context else ''}: "
+                       f"{json.dumps(data)[:300]}")
+                print(f"      {msg}")
+                last_anomaly = {"context": context, "status_code": 200, "body": json.dumps(data)[:500],
+                                 "note": "missing 'records' key"}
+                time.sleep(15 * (attempt + 1))
+                continue
+
+            return data
+
         except requests.exceptions.Timeout:
             wait = 15 * (attempt + 1)
-            print(f"      timeout, retrying in {wait}s...")
+            print(f"      timeout{(' [' + context + ']') if context else ''}, retrying in {wait}s...")
+            last_anomaly = {"context": context, "note": "timeout"}
             time.sleep(wait)
         except (requests.exceptions.ConnectionError, requests.exceptions.SSLError):
             wait = 15 * (attempt + 1)
-            print(f"      connection error, retrying in {wait}s...")
+            print(f"      connection error{(' [' + context + ']') if context else ''}, retrying in {wait}s...")
+            last_anomaly = {"context": context, "note": "connection error"}
             time.sleep(wait)
         except Exception as e:
-            print(f"      error: {e}, retrying in 15s...")
+            print(f"      error{(' [' + context + ']') if context else ''}: {e}, retrying in 15s...")
+            last_anomaly = {"context": context, "note": f"exception: {e}"}
             time.sleep(15)
+
+    # All retries exhausted without a usable response.
+    if last_anomaly is not None:
+        last_anomaly["exhausted_retries"] = True
+        api_anomalies.append(last_anomaly)
     return None
 
 
 def fetch_state_day(state, date_v2):
-    """Fetch all records for one state on one day. Returns (state, records).
+    """Fetch all records for one state on one day. Returns (state, records, pages).
     Pure I/O, no shared state touched — safe to run from any thread."""
     records = []
     offset = 0
@@ -187,8 +273,11 @@ def fetch_state_day(state, date_v2):
             "filters[State]": state,
             "filters[Arrival_Date]": date_v2,
         }
-        data = fetch_page(params)
+        context = f"{state} {date_v2} offset={offset}"
+        data = fetch_page(params, context=context)
         if not data:
+            # fetch_page already logged the anomaly. Stop paging this
+            # state/day rather than looping forever on a broken response.
             break
         batch = data.get("records", [])
         records.extend(batch)
@@ -214,7 +303,14 @@ def fetch_all_states_for_day(date_v2):
     """
     results = {}
     with ThreadPoolExecutor(max_workers=FETCH_MAX_WORKERS) as executor:
-        futures = [executor.submit(fetch_state_day, state, date_v2) for state in STATES]
+        futures = []
+        for state in STATES:
+            futures.append(executor.submit(fetch_state_day, state, date_v2))
+            # Staggering submission (rather than firing all 33 at once)
+            # spreads the burst of initial requests out over time, which
+            # is gentler on any per-second rate limit even though the
+            # worker pool itself is already capped.
+            time.sleep(INTER_STATE_DELAY_SECONDS)
         completed = 0
         for future in as_completed(futures):
             state, records, pages = future.result()
@@ -245,6 +341,7 @@ def process_week(week_start):
               f"({FETCH_MAX_WORKERS} parallel workers)...")
 
         state_results = fetch_all_states_for_day(date_v2)
+        time.sleep(INTER_DAY_DELAY_SECONDS)
 
         # Everything below is sequential, single-threaded — safe updates
         # to crop_cache/mandi_cache and the agg/minmax dicts, no race
@@ -418,6 +515,24 @@ def get_progress():
     return None
 
 
+# NOTE (one-time manual step, not automated by this script):
+# A prior run advanced backfill_progress.last_completed_week_start to
+# 2016-01-25 while ~27 straight days of requests were silently returning
+# swallowed error responses (see fetch_page's anomaly handling above).
+# That means every crop/mandi/variety file for the weeks in that stretch
+# is missing real data and will NOT be retried automatically, because the
+# resume logic only ever looks forward from last_completed_week_start.
+#
+# Before your next scheduled run, manually rewind progress on Account 2:
+#   UPDATE backfill_progress
+#   SET last_completed_week_start = '2015-12-21',  -- last known-good week
+#       total_weeks_done = total_weeks_done - 5     -- undo the 5 bad weeks
+#   WHERE id = 1;
+# Adjust the numbers to match whatever your table actually shows for
+# total_weeks_done right now. This makes the next run reprocess
+# 2015-W53 through 2016-W4 from the government API, now with the
+# validation fix in place so a repeat of the same failure would be
+# visible in weekly_backfill_failures.json instead of silent.
 def update_progress(week_start, total_weeks_done):
     supabase_history.table("backfill_progress").update({
         "last_completed_week_start": week_start.isoformat(),
@@ -509,6 +624,20 @@ if __name__ == "__main__":
                 {"key": key, "error": err} for key, err in upload_failures
             ]
 
+    # Surface API-level anomalies (rate limits, quota errors, malformed
+    # responses) the same way upload failures are surfaced — persisted to
+    # the failures file and printed, so a "everything looks empty" run
+    # never again passes silently as a clean 0-failure run.
+    if api_anomalies:
+        print(f"\n{len(api_anomalies)} API request(s) never returned usable data "
+              f"after retries (rate limits / quota / malformed responses):")
+        for a in api_anomalies[:20]:
+            print(f"  - {a.get('context', '')}: {a.get('note', a.get('body', ''))[:200]}")
+        if len(api_anomalies) > 20:
+            print(f"  ... and {len(api_anomalies) - 20} more")
+        run_label = datetime.now().isoformat(timespec="seconds") + "_api_anomalies"
+        failures[run_label] = api_anomalies
+
     save_failures(failures)
 
     print(f"\n{'='*50}")
@@ -523,7 +652,11 @@ if __name__ == "__main__":
         if current_week >= today_monday:
             print("FULLY CAUGHT UP — historical backfill complete!")
     if failures:
-        print(f"{len(failures)} week(s) have failures — check weekly_backfill_failures.json")
+        print(f"{len(failures)} failure batch(es) logged — check weekly_backfill_failures.json")
+    if api_anomalies:
+        print(f"WARNING: {len(api_anomalies)} state/day fetches returned no usable data after "
+              f"retries — the 'X records' counts above may UNDERCOUNT real data. "
+              f"Check weekly_backfill_failures.json before trusting a run full of zeros.")
     print(f"{'='*50}")
 
     if upload_failures:
