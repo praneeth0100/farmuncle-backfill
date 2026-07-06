@@ -43,6 +43,12 @@ HEADERS = {
 
 FAILURES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "weekly_backfill_failures.json")
 
+# Fetching 33 states/day is embarrassingly parallel — none of them depend
+# on each other. Kept modest (not matching R2's 20) since we don't know
+# the government API's real throttling behavior under concurrency; this
+# is a starting point to benchmark, not an assumed-optimal number.
+FETCH_MAX_WORKERS = 10
+
 STATES = [
     "Andhra Pradesh", "Arunachal Pradesh", "Assam", "Bihar",
     "Chattisgarh", "Goa", "Gujarat", "Haryana", "Himachal Pradesh",
@@ -53,6 +59,14 @@ STATES = [
     "Jammu and Kashmir", "Puducherry", "Chandigarh", "Andaman and Nicobar",
 ]
 
+# Reused session for the government API — reuses TCP connections instead
+# of establishing a fresh one per request. Pool size matches worker count
+# so concurrent fetches don't contend for a too-small connection pool.
+session = requests.Session()
+_adapter = requests.adapters.HTTPAdapter(pool_maxsize=FETCH_MAX_WORKERS + 5)
+session.mount("https://", _adapter)
+session.mount("http://", _adapter)
+
 # Account 1 client — reference tables only (crops, mandis)
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 
@@ -62,7 +76,10 @@ supabase_history = create_client(HISTORY_SUPABASE_URL, HISTORY_SUPABASE_KEY)
 # R2 (S3-compatible) client — where all price history now lives.
 # max_pool_connections is bumped to match our parallel worker count so
 # boto3 doesn't log pool-exhaustion warnings or silently queue requests.
-R2_MAX_WORKERS = 20
+# Starting conservative (12, not 20) since we haven't benchmarked R2's
+# real throttling behavior under concurrency yet — safer to under-ask
+# and measure than assume a higher number is free performance.
+R2_MAX_WORKERS = 12
 
 r2 = boto3.client(
     "s3",
@@ -141,7 +158,7 @@ def get_or_create_mandi(market, state, district):
 def fetch_page(params):
     for attempt in range(4):
         try:
-            r = requests.get(API_BASE_V2, params=params, headers=HEADERS, timeout=90)
+            r = session.get(API_BASE_V2, params=params, headers=HEADERS, timeout=90)
             return r.json()
         except requests.exceptions.Timeout:
             wait = 15 * (attempt + 1)
@@ -158,9 +175,11 @@ def fetch_page(params):
 
 
 def fetch_state_day(state, date_v2):
-    """Fetch all records for one state on one day. Returns list of raw records."""
+    """Fetch all records for one state on one day. Returns (state, records).
+    Pure I/O, no shared state touched — safe to run from any thread."""
     records = []
     offset = 0
+    pages = 0
     while True:
         params = {
             "api-key": API_KEY, "format": "json",
@@ -173,21 +192,45 @@ def fetch_state_day(state, date_v2):
             break
         batch = data.get("records", [])
         records.extend(batch)
+        pages += 1
         if len(batch) < PAGE_SIZE:
             break
         offset += PAGE_SIZE
-        print(f"      ...paginating {state}, {len(records)} records so far")
         time.sleep(0.3)
-    return records
+    return state, records, pages
+
+
+def fetch_all_states_for_day(date_v2):
+    """
+    Fetches all 33 states for one day IN PARALLEL. This is the actual fix
+    for the slow-fetch bottleneck — states are fully independent network
+    calls, so there's no reason to wait for one before starting the next.
+
+    Returns a dict {state: records}. No shared mutable state is touched
+    here (crop/mandi caches, aggregation) — that all happens afterward,
+    sequentially, once every state's raw records are back. This keeps the
+    same "workers only do independent I/O" safety principle used for the
+    R2 upload side.
+    """
+    results = {}
+    with ThreadPoolExecutor(max_workers=FETCH_MAX_WORKERS) as executor:
+        futures = [executor.submit(fetch_state_day, state, date_v2) for state in STATES]
+        completed = 0
+        for future in as_completed(futures):
+            state, records, pages = future.result()
+            results[state] = records
+            completed += 1
+            page_note = f" ({pages} pages)" if pages > 1 else ""
+            print(f"    [{completed}/{len(STATES)}] {state}: {len(records)} records{page_note}")
+    return results
 
 
 def process_week(week_start):
     """
-    Fetches 7 days of data across all states, aggregates in memory, and
-    ADDS the resulting rows into run_accumulator (in-memory only). Nothing
-    is written to R2 here — that happens once at the end of the whole run,
-    in flush_to_r2(), so each affected file gets touched once per run
-    instead of once per week.
+    Fetches 7 days of data (each day's 33 states fetched IN PARALLEL),
+    aggregates in memory, and ADDS the resulting rows into run_accumulator.
+    Nothing is written to R2 here — that happens once at the end of the
+    whole run, in flush_to_r2().
     """
     year, week, _ = week_start.isocalendar()
     print(f"\nWeek {year}-W{week} (starting {week_start})")
@@ -198,11 +241,15 @@ def process_week(week_start):
     for day_offset in range(7):
         day = week_start + timedelta(days=day_offset)
         date_v2 = day.strftime("%d-%m-%Y")
-        print(f"  fetching {date_v2} across {len(STATES)} states...")
+        print(f"  fetching {date_v2} across {len(STATES)} states "
+              f"({FETCH_MAX_WORKERS} parallel workers)...")
 
-        for state_idx, state in enumerate(STATES, 1):
-            records = fetch_state_day(state, date_v2)
-            print(f"    [{state_idx}/{len(STATES)}] {state}: {len(records)} records")
+        state_results = fetch_all_states_for_day(date_v2)
+
+        # Everything below is sequential, single-threaded — safe updates
+        # to crop_cache/mandi_cache and the agg/minmax dicts, no race
+        # conditions, since parallelism was only in the fetch above.
+        for state, records in state_results.items():
             for rec in records:
                 try:
                     commodity = rec.get("Commodity", "").strip()
@@ -231,7 +278,6 @@ def process_week(week_start):
 
                 except Exception:
                     continue
-            time.sleep(0.2)
 
     week_row_count = 0
     for (crop_id, mandi_id, variety), price_dates in agg.items():
@@ -328,6 +374,7 @@ def flush_to_r2():
     print(f"\nFlushing {total_keys} crop-mandi-variety files to R2 "
           f"using {R2_MAX_WORKERS} parallel workers...")
 
+    flush_start = time.perf_counter()
     failures = []
     completed = 0
 
@@ -347,6 +394,8 @@ def flush_to_r2():
                 print(f"  uploaded {completed}/{total_keys} "
                       f"({len(failures)} failed so far)")
 
+    flush_elapsed = time.perf_counter() - flush_start
+
     if failures:
         print(f"\n{len(failures)} file(s) FAILED to upload:")
         for r2_key, err in failures[:20]:
@@ -355,6 +404,9 @@ def flush_to_r2():
             print(f"  ... and {len(failures) - 20} more (see full list above/in logs)")
     else:
         print("Flush complete — all files uploaded successfully.")
+
+    print(f"Flush took {flush_elapsed:.1f}s for {total_keys} files "
+          f"({flush_elapsed / max(total_keys, 1):.3f}s/file average)")
 
     return failures
 
@@ -415,8 +467,10 @@ if __name__ == "__main__":
 
     # Flush ONCE at the very end of the run, not every few weeks. This is
     # safe now because:
-    #  1. Re-fetching from the government API (the cost of "starting over"
-    #     on interruption) is fast — confirmed from real runs.
+    #  1. Re-fetching from the government API on interruption isn't
+    #     instant, but it's much faster than the R2 upload step was
+    #     before parallelization — the real cost was always the uploads,
+    #     not the fetching.
     #  2. The merge logic is idempotent — re-processing the same weeks a
     #     second time just re-writes the same values, no duplication.
     #  3. Flushing once per run (instead of every 5 weeks) means each file
@@ -448,6 +502,12 @@ if __name__ == "__main__":
             print(f"\n{len(upload_failures)} file(s) failed to upload — "
                   f"progress NOT advanced. Next run will automatically "
                   f"redo this same batch from the government API.")
+            # Persist the failed keys so they're inspectable later, not
+            # just printed once and lost when the log scrolls away.
+            run_label = datetime.now().isoformat(timespec="seconds")
+            failures[run_label] = [
+                {"key": key, "error": err} for key, err in upload_failures
+            ]
 
     save_failures(failures)
 
